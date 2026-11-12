@@ -43,6 +43,8 @@ type Medicine = {
   day: string;
   datetime: string;
   checked: boolean;
+  repeatDays?: number[]; // 0 = อา ... 6 = ส (ว่าง/ไม่มี = เตือนครั้งเดียวตามวันที่เลือก)
+  lastChecked?: string; // วันที่เช็กล่าสุด ใช้กับยาที่เตือนซ้ำ (รีเซ็ตเองเมื่อขึ้นวันใหม่)
   notificationId?: string | string[];
 };
 
@@ -58,6 +60,33 @@ const MED_TYPE = [
   "ยาลดไขมันในเลือด",
   "ยาระบาย",
 ];
+
+const DAY_LABELS = ["อา", "จ", "อ", "พ", "พฤ", "ศ", "ส"];
+
+const todayKey = (d: Date) =>
+  `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+
+const repeatLabel = (days: number[]) =>
+  days.length === 7
+    ? "ทุกวัน"
+    : "ทุก " +
+      [...days]
+        .sort((a, b) => a - b)
+        .map((d) => DAY_LABELS[d])
+        .join(" ");
+
+// หาวันเวลาครั้งถัดไปที่ตรงกับวันที่เลือก (ใช้เป็น "รอบแรก" ของยาที่เตือนซ้ำ)
+const nextOccurrence = (time: Date, days: number[]): Date => {
+  const base = new Date();
+  for (let i = 0; i < 8; i++) {
+    const c = new Date(base);
+    c.setDate(base.getDate() + i);
+    c.setHours(time.getHours(), time.getMinutes(), 0, 0);
+    if (days.includes(c.getDay()) && c > base) return c;
+  }
+  return base;
+};
+
 export default function main() {
   const [name, Setname] = useState("");
   const [age, setAge] = useState("");
@@ -71,6 +100,9 @@ export default function main() {
   //const [time, settime] = useState(new Date());
   const [period, setperiod] = useState("");
 
+  // เวลาปัจจุบัน อัปเดตทุก 10 วินาที ใช้เช็กว่ายาถึงเวลาหรือยัง
+  const [now, setNow] = useState(new Date());
+
   /*MED VAR*/
   const [medname, setmedname] = useState("");
   const [medtype, setmedtype] = useState("");
@@ -80,6 +112,7 @@ export default function main() {
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [medtime, setmedtime] = useState<Date | null>(null);
   const [showTimePicker, setShowTimePicker] = useState(false);
+  const [medrepeat, setmedrepeat] = useState<number[]>([]);
 
   const [defaultPickerDate] = useState(() => new Date());
 
@@ -91,9 +124,7 @@ export default function main() {
         value: meddate ?? new Date(),
         mode: "date",
         minimumDate: new Date(),
-        onChange: (event, selectedDate) => {
-          if (event.type === "set" && selectedDate) setmeddate(selectedDate);
-        },
+        onValueChange: (event, selectedDate) => setmeddate(selectedDate),
       });
     } else {
       setShowDatePicker(true);
@@ -106,9 +137,7 @@ export default function main() {
         value: medtime ?? new Date(),
         mode: "time",
         is24Hour: true,
-        onChange: (event, selectedTime) => {
-          if (event.type === "set" && selectedTime) setmedtime(selectedTime);
-        },
+        onValueChange: (event, selectedTime) => setmedtime(selectedTime),
       });
     } else {
       setShowTimePicker(true);
@@ -122,6 +151,36 @@ export default function main() {
     combined.setSeconds(0);
     combined.setMilliseconds(0);
     return combined;
+  };
+
+  const toggleRepeatDay = (d: number) => {
+    setmedrepeat((prev) =>
+      prev.includes(d) ? prev.filter((x) => x !== d) : [...prev, d],
+    );
+  };
+
+  // ---------- เช็กสถานะยา ----------
+  const isRepeating = (med: Medicine) =>
+    !!med.repeatDays && med.repeatDays.length > 0;
+
+  // เช็กแล้วหรือยัง (ยาเตือนซ้ำ: นับเฉพาะของวันนี้)
+  const isCheckedNow = (med: Medicine) =>
+    isRepeating(med) ? med.lastChecked === todayKey(now) : med.checked;
+
+  // ถึงเวลากินแล้ว และยังไม่ได้เช็ก
+  const isDue = (med: Medicine) => {
+    if (isCheckedNow(med)) return false;
+    const dt = new Date(med.datetime);
+
+    if (isRepeating(med)) {
+      if (!med.repeatDays!.includes(now.getDay())) return false;
+      if (now < dt) return false; // ยังไม่ถึงรอบแรก
+      const today = new Date(now);
+      today.setHours(dt.getHours(), dt.getMinutes(), 0, 0);
+      return now >= today;
+    }
+
+    return now >= dt;
   };
 
   let gender_thai = gender === "male" ? "ชาย" : "หญิง";
@@ -162,6 +221,11 @@ export default function main() {
 
     updatePeriod();
     const id = setInterval(updatePeriod, 60000); // เช็คทุก 1 นาทีพอ
+    return () => clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    const id = setInterval(() => setNow(new Date()), 10000);
     return () => clearInterval(id);
   }, []);
 
@@ -210,20 +274,23 @@ export default function main() {
 
   const toggleCheck = (id: string) => {
     const target = medicines.find((m) => m.id === id);
-    if (NOTIFICATION_ENABLE && target && !target.checked) {
+    if (!target || !isDue(target)) return; // กดเช็กได้เฉพาะตอนถึงเวลา
+
+    const repeating = isRepeating(target);
+
+    // ยาครั้งเดียว: เช็กแล้วยกเลิกการเตือนที่เหลือ
+    // ยาเตือนซ้ำ: ห้ามยกเลิก ไม่งั้นสัปดาห์หน้าจะไม่เตือน
+    if (NOTIFICATION_ENABLE && !repeating) {
       cancelMedicineNotification(target.notificationId);
     }
 
     setMedicines((prev) => {
-      const updated = prev.map((med) =>
-        med.id === id
-          ? {
-              ...med,
-              checked: !med.checked,
-              notificationId: med.checked ? med.notificationId : undefined, // ถ้าเช็คแล้วให้ลบ notificationId
-            }
-          : med,
-      );
+      const updated = prev.map((med) => {
+        if (med.id !== id) return med;
+        return repeating
+          ? { ...med, checked: true, lastChecked: todayKey(new Date()) }
+          : { ...med, checked: true, notificationId: undefined };
+      });
       saveMedicines(updated); // save ทันทีหลัง toggle
       return updated;
     });
@@ -235,7 +302,9 @@ export default function main() {
   ) => {
     setMedicines((prev) => {
       const updated = prev.map((med) =>
-        med.id === id ? { ...med, ...newdata, checked: false } : med,
+        med.id === id
+          ? { ...med, ...newdata, checked: false, lastChecked: undefined }
+          : med,
       );
       saveMedicines(updated);
       return updated;
@@ -252,6 +321,7 @@ export default function main() {
     setmedamount("");
     setmeddate(null);
     setmedtime(null);
+    setmedrepeat([]);
   };
 
   const openEditMedicine = (med: Medicine) => {
@@ -262,6 +332,7 @@ export default function main() {
     setmedamount(med.amount);
     setmeddate(dt);
     setmedtime(dt);
+    setmedrepeat(med.repeatDays ?? []);
 
     setaddmedhead("แก้ไขยา 💊⚙️");
 
@@ -303,7 +374,10 @@ export default function main() {
       return;
     }
 
-    if (meddate === null) {
+    const isRepeat = medrepeat.length > 0;
+
+    // ถ้าเลือกวันเตือนซ้ำ ไม่ต้องเลือกวันที่
+    if (!isRepeat && meddate === null) {
       alert("กรุณากรอกวันที่");
       return;
     }
@@ -313,10 +387,11 @@ export default function main() {
       return;
     }
 
-    const selectedDateTime = combineDateTime(meddate, medtime);
-    const now = new Date();
+    const selectedDateTime = isRepeat
+      ? nextOccurrence(medtime, medrepeat)
+      : combineDateTime(meddate as Date, medtime);
 
-    if (selectedDateTime < now) {
+    if (!isRepeat && selectedDateTime < new Date()) {
       alert("กรุณาเลือกวันที่และเวลาที่ยังไม่ผ่านไป");
       return;
     }
@@ -337,6 +412,7 @@ export default function main() {
           medtype,
           medamount,
           selectedDateTime,
+          isRepeat ? medrepeat : undefined,
         )
       : undefined;
 
@@ -348,12 +424,13 @@ export default function main() {
         hour: "2-digit",
         minute: "2-digit",
       }),
-      day: meddate.toLocaleDateString("th-TH", {
+      day: selectedDateTime.toLocaleDateString("th-TH", {
         day: "numeric",
         month: "long",
         year: "numeric",
       }),
       datetime: selectedDateTime.toISOString(),
+      repeatDays: isRepeat ? [...medrepeat].sort((a, b) => a - b) : undefined,
       notificationId,
     };
 
@@ -391,13 +468,8 @@ export default function main() {
       {expage === "addmed" /*addmed*/ && (
         <>
           <View style={styles.blackcon}>
-            <View style={styles.concard}>
-              <TouchableOpacity
-                style={styles.closecon}
-                onPress={() => {
-                  setexpage("");
-                }}
-              >
+            <View style={[styles.concard, { height: 650 }]}>
+              <TouchableOpacity style={styles.closecon} onPress={closeMedModal}>
                 <Image
                   style={styles.medboxiconimg}
                   source={require("../../assets/images/close.png")}
@@ -473,23 +545,29 @@ export default function main() {
                 placeholder="กรอกจำนวนยา"
                 keyboardType="numeric"
               />
-              <Text style={styles.conlabel}>วันที่ทานยา</Text>
-              <TouchableOpacity
-                style={styles.coninput}
-                onPress={() => {
-                  openDatePicker();
-                }}
-              >
-                <Text>
-                  {meddate
-                    ? meddate.toLocaleDateString("th-TH", {
-                        day: "numeric",
-                        month: "long",
-                        year: "numeric",
-                      })
-                    : "แตะเพื่อเลือกวันที่"}
-                </Text>
-              </TouchableOpacity>
+
+              {/* เลือกวันเตือนซ้ำแล้ว -> ซ่อนช่องวันที่ (ไม่ต้องใช้) */}
+              {medrepeat.length === 0 && (
+                <>
+                  <Text style={styles.conlabel}>วันที่ทานยา</Text>
+                  <TouchableOpacity
+                    style={styles.coninput}
+                    onPress={() => {
+                      openDatePicker();
+                    }}
+                  >
+                    <Text>
+                      {meddate
+                        ? meddate.toLocaleDateString("th-TH", {
+                            day: "numeric",
+                            month: "long",
+                            year: "numeric",
+                          })
+                        : "แตะเพื่อเลือกวันที่"}
+                    </Text>
+                  </TouchableOpacity>
+                </>
+              )}
 
               {showDatePicker && Platform.OS !== "android" && (
                 <DateTimePicker
@@ -530,6 +608,28 @@ export default function main() {
                   }}
                 />
               )}
+
+              <Text style={styles.conlabel2}>
+                เตือนซ้ำทุกสัปดาห์ (ไม่เลือก = ครั้งเดียว)
+              </Text>
+              <View style={styles.dayrow}>
+                {DAY_LABELS.map((label, d) => {
+                  const on = medrepeat.includes(d);
+                  return (
+                    <TouchableOpacity
+                      key={d}
+                      style={[styles.daychip, on && styles.daychipon]}
+                      onPress={() => toggleRepeatDay(d)}
+                    >
+                      <Text
+                        style={[styles.daychiptext, on && styles.daychiptexton]}
+                      >
+                        {label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
 
               <TouchableOpacity
                 style={styles.medsavebut}
@@ -655,54 +755,79 @@ export default function main() {
                 {medicines.length === 0 ? (
                   <Text style={styles.noyet}>ยังไม่มีรายการยา</Text>
                 ) : (
-                  medicines.map((med) => (
-                    <View key={med.id} style={styles.medbox}>
-                      <Text style={styles.medboxname}>{med.name}</Text>
-                      <Text style={styles.medboxamount}>
-                        ทาน {med.amount} เม็ด
-                      </Text>
-                      <Text style={styles.medtypetext}>
-                        {"•"} {med.type}
-                      </Text>
-                      <Text style={styles.medboxtime}>เวลา {med.time} น.</Text>
-                      <Text style={styles.medboxday}>วันที่ {med.day}</Text>
+                  medicines.map((med) => {
+                    const due = isDue(med);
+                    const done = isCheckedNow(med);
+                    const repeating = isRepeating(med);
 
-                      <TouchableOpacity
-                        style={styles.medconfigbut}
-                        onPress={() => openEditMedicine(med)}
+                    return (
+                      <View
+                        key={med.id}
+                        style={[styles.medbox, due && styles.medboxdue]}
                       >
-                        <Image
-                          style={styles.medboxiconimg}
-                          source={require("../../assets/images/setting.png")}
-                        />
-                      </TouchableOpacity>
-                      <TouchableOpacity
-                        style={
-                          med.checked
-                            ? styles.medcheckbut
-                            : styles.medcheckundone
-                        }
-                        onPress={() => toggleCheck(med.id)}
-                      >
-                        <Image
-                          style={styles.medboxiconimg}
-                          source={require("../../assets/images/check-mark.png")}
-                        />
-                      </TouchableOpacity>
-                      <TouchableOpacity
-                        style={styles.meddeletebut}
-                        onPress={() => {
-                          setDeletingMedId(med.id);
-                          setexpage("delonemed");
-                        }}
-                      >
-                        <Image
-                          style={styles.medboxiconimgmini}
-                          source={require("../../assets/images/trashcan.png")}
-                        />
-                      </TouchableOpacity>
-                    </View>
-                  ))
+                        <Text
+                          style={[
+                            styles.medboxname,
+                            due && styles.medboxnamedue,
+                          ]}
+                        >
+                          {med.name}
+                        </Text>
+                        <Text style={styles.medboxamount}>
+                          ทาน {med.amount} เม็ด
+                        </Text>
+                        <Text style={styles.medtypetext}>
+                          {"•"} {med.type}
+                        </Text>
+                        <Text style={styles.medboxtime}>
+                          เวลา {med.time} น.
+                        </Text>
+                        <Text style={styles.medboxday}>
+                          {repeating
+                            ? repeatLabel(med.repeatDays!)
+                            : `วันที่ ${med.day}`}
+                        </Text>
+
+                        <TouchableOpacity
+                          style={styles.medconfigbut}
+                          onPress={() => openEditMedicine(med)}
+                        >
+                          <Image
+                            style={styles.medboxiconimg}
+                            source={require("../../assets/images/setting.png")}
+                          />
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          style={
+                            done
+                              ? styles.medcheckbut
+                              : due
+                                ? styles.medcheckdue
+                                : styles.medcheckundone
+                          }
+                          disabled={!due}
+                          onPress={() => toggleCheck(med.id)}
+                        >
+                          <Image
+                            style={styles.medboxiconimg}
+                            source={require("../../assets/images/check-mark.png")}
+                          />
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          style={styles.meddeletebut}
+                          onPress={() => {
+                            setDeletingMedId(med.id);
+                            setexpage("delonemed");
+                          }}
+                        >
+                          <Image
+                            style={styles.medboxiconimgmini}
+                            source={require("../../assets/images/trashcan.png")}
+                          />
+                        </TouchableOpacity>
+                      </View>
+                    );
+                  })
                 )}
               </ScrollView>
 
@@ -1054,6 +1179,13 @@ const styles = StyleSheet.create({
     marginBottom: 10,
   },
 
+  // กล่องยาที่ถึงเวลากินแล้ว (ไฮไลต์)
+  medboxdue: {
+    backgroundColor: "#f7d8ff",
+    borderWidth: 2.5,
+    borderColor: "#e789dc",
+  },
+
   medboxname: {
     color: "#000",
     fontSize: 18,
@@ -1062,6 +1194,10 @@ const styles = StyleSheet.create({
     position: "absolute",
     left: 25,
     top: 5,
+  },
+  // ชื่อยาที่ถึงเวลากินแล้ว
+  medboxnamedue: {
+    color: "#8e3091",
   },
   medboxamount: {
     color: "#000",
@@ -1149,6 +1285,23 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
 
+  // ปุ่มเช็กตอนถึงเวลากินแล้ว (กดได้)
+  medcheckdue: {
+    width: 40,
+    height: 40,
+    backgroundColor: "#ffebaf",
+    borderWidth: 2,
+    borderColor: "#f1d15d",
+    borderRadius: 8,
+
+    position: "absolute",
+    right: 10,
+    bottom: 5,
+
+    justifyContent: "center",
+    alignItems: "center",
+  },
+
   meddeletebut: {
     width: 30,
     height: 30,
@@ -1219,7 +1372,7 @@ const styles = StyleSheet.create({
   concard: {
     zIndex: 35,
     width: 350,
-    height: 500,
+    height: 300,
     backgroundColor: "#fff",
     borderWidth: 1,
     borderColor: "#000",
@@ -1265,6 +1418,13 @@ const styles = StyleSheet.create({
     alignSelf: "flex-start",
   },
 
+  conlabel2: {
+    fontSize: 14,
+    marginBottom: 4,
+    marginTop: 12,
+    alignSelf: "flex-start",
+  },
+
   coninput: {
     width: "80%",
     borderWidth: 1,
@@ -1272,6 +1432,35 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     padding: 4,
     fontSize: 16,
+  },
+
+  // แถวปุ่มเลือกวันเตือนซ้ำ
+  dayrow: {
+    width: "100%",
+    flexDirection: "row",
+    justifyContent: "space-between",
+  },
+  daychip: {
+    width: 38,
+    height: 36,
+    borderWidth: 1,
+    borderColor: "#ccc",
+    borderRadius: 18,
+    backgroundColor: "#fff",
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  daychipon: {
+    backgroundColor: "#edc6ff",
+    borderColor: "#76267d",
+  },
+  daychiptext: {
+    fontSize: 14,
+    color: "#555",
+  },
+  daychiptexton: {
+    color: "#48254c",
+    fontWeight: "600",
   },
 
   typeOverlay: {
