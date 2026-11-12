@@ -1181,9 +1181,9 @@ const styles = StyleSheet.create({
 
   // กล่องยาที่ถึงเวลากินแล้ว (ไฮไลต์)
   medboxdue: {
-    backgroundColor: "#f7d8ff",
+    backgroundColor: "#fffdf3",
     borderWidth: 2.5,
-    borderColor: "#e789dc",
+    borderColor: "#d077c7",
   },
 
   medboxname: {
