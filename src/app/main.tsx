@@ -46,6 +46,7 @@ type Medicine = {
   repeatDays?: number[]; // 0 = อา ... 6 = ส (ว่าง/ไม่มี = เตือนครั้งเดียวตามวันที่เลือก)
   lastChecked?: string; // วันที่เช็กล่าสุด ใช้กับยาที่เตือนซ้ำ (รีเซ็ตเองเมื่อขึ้นวันใหม่)
   notificationId?: string | string[];
+  skippedday?: number; // วันที่ไม่ต้องตั้งเตือนตามติด (เช็กแล้ว)
 };
 
 const MED_TYPE = [
@@ -243,9 +244,37 @@ export default function main() {
 
   const loadMedicines = async () => {
     const saved = await AsyncStorage.getItem("medicines");
-    if (saved) {
-      setMedicines(JSON.parse(saved));
+    if (!saved) return;
+
+    let list: Medicine[] = JSON.parse(saved);
+
+    if (NOTIFICATION_ENABLE) {
+      const today = todayKey(new Date());
+      let changed = false;
+
+      list = await Promise.all(
+        list.map(async (med) => {
+          if (med.skippedday === undefined || med.lastChecked === today) {
+            return med;
+          }
+          await cancelMedicineNotification(med.notificationId);
+          const ids = await scheduleMedicineNotification(
+            med.name,
+            med.type,
+            med.amount,
+            new Date(med.datetime),
+            med.repeatDays,
+          );
+          changed = true;
+          const { skippedday, ...rest } = med;
+          return { ...rest, notificationId: ids };
+        }),
+      );
+
+      if (changed) await saveMedicines(list);
     }
+
+    setMedicines(list);
   };
 
   const profileImages = {
@@ -272,26 +301,42 @@ export default function main() {
     });
   };
 
-  const toggleCheck = (id: string) => {
+  const toggleCheck = async (id: string) => {
     const target = medicines.find((m) => m.id === id);
-    if (!target || !isDue(target)) return; // กดเช็กได้เฉพาะตอนถึงเวลา
+    if (!target || !isDue(target)) return;
 
     const repeating = isRepeating(target);
+    const todayDay = new Date().getDay();
+    let newIds: string[] | undefined;
 
-    // ยาครั้งเดียว: เช็กแล้วยกเลิกการเตือนที่เหลือ
-    // ยาเตือนซ้ำ: ห้ามยกเลิก ไม่งั้นสัปดาห์หน้าจะไม่เตือน
-    if (NOTIFICATION_ENABLE && !repeating) {
-      cancelMedicineNotification(target.notificationId);
+    if (NOTIFICATION_ENABLE) {
+      await cancelMedicineNotification(target.notificationId);
+      if (repeating) {
+        newIds = await scheduleMedicineNotification(
+          target.name,
+          target.type,
+          target.amount,
+          new Date(target.datetime),
+          target.repeatDays,
+          todayDay,
+        );
+      }
     }
 
     setMedicines((prev) => {
       const updated = prev.map((med) => {
         if (med.id !== id) return med;
         return repeating
-          ? { ...med, checked: true, lastChecked: todayKey(new Date()) }
+          ? {
+              ...med,
+              checked: true,
+              lastChecked: todayKey(new Date()),
+              notificationId: newIds,
+              skippedday: todayDay,
+            }
           : { ...med, checked: true, notificationId: undefined };
       });
-      saveMedicines(updated); // save ทันทีหลัง toggle
+      saveMedicines(updated);
       return updated;
     });
   };
@@ -303,7 +348,13 @@ export default function main() {
     setMedicines((prev) => {
       const updated = prev.map((med) =>
         med.id === id
-          ? { ...med, ...newdata, checked: false, lastChecked: undefined }
+          ? {
+              ...med,
+              ...newdata,
+              checked: false,
+              lastChecked: undefined,
+              skippedday: undefined,
+            }
           : med,
       );
       saveMedicines(updated);

@@ -63,6 +63,7 @@ export async function scheduleMedicineNotification(
   amount: string,
   date: Date,
   repeatDays?: number[],
+  skipFollowUpDay?: number, // วันที่ไม่ต้องตั้งเตือนตามติด (เช็กแล้ว)
 ): Promise<string[]> {
   if (!NOTIFICATION_ENABLE || !Notifications) return [];
 
@@ -82,7 +83,8 @@ export async function scheduleMedicineNotification(
     const baseMinutes = date.getHours() * 60 + date.getMinutes();
 
     for (const day of repeatDays) {
-      for (let i = 0; i < REPEAT_MINUTES.length; i++) {
+      const count = day === skipFollowUpDay ? 1 : REPEAT_MINUTES.length; // skipFollowUpDay -> เตือนครั้งเดียว
+      for (let i = 0; i < count; i++) {
         const total = baseMinutes + REPEAT_MINUTES[i];
         const dayShift = Math.floor(total / 1440); // เตือนซ้ำข้ามเที่ยงคืน -> ขยับไปวันถัดไป
         const minuteOfDay = total % 1440;
@@ -133,5 +135,21 @@ export async function cancelMedicineNotification(
 
   await Promise.all(
     list.map((id) => Notifications!.cancelScheduledNotificationAsync(id)),
+  );
+}
+
+export async function debugScheduled(): Promise<string> {
+  if (!Notifications) return "ไม่มี Notifications";
+  const all = await Notifications.getAllScheduledNotificationsAsync();
+  return (
+    `ทั้งหมด ${all.length} ตัว\n` +
+    all
+      .map((n) => {
+        const t: any = n.trigger;
+        return `${n.content.title?.slice(0, 22)} | ป้ายยา:${
+          n.content.data?.medId ? "มี" : "ไม่มี"
+        } | วัน${t?.weekday ?? "-"} ${t?.hour ?? ""}:${t?.minute ?? ""}`;
+      })
+      .join("\n")
   );
 }
